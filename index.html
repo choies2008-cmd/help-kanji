@@ -33,7 +33,7 @@
         <div class="import-grid">
           <article class="import-card">
             <div class="card-icon">PDF</div>
-            <div class="import-copy"><h2>PDF에서 가져오기</h2><p>PDF의 텍스트를 추출하고 AI가 단어 정보를 분류합니다.</p></div>
+            <div class="import-copy"><h2>PDF에서 가져오기</h2><p>PDF의 글자와 배치를 분석해 단어 후보를 추출하고, 등록 전에 직접 검토합니다.</p></div>
             <label class="button button-primary file-button">PDF 파일 선택<input type="file" id="pdfInput" accept="application/pdf"></label>
           </article>
           <article class="import-card">
@@ -99,15 +99,8 @@
       </section>
 
       <section class="page" id="page-settings">
-        <div class="page-heading"><div><p class="eyebrow">PREFERENCES & DATA</p><h1>설정</h1><p class="subheading">AI 연결과 단어장 데이터를 관리합니다.</p></div></div>
+        <div class="page-heading"><div><p class="eyebrow">PREFERENCES & DATA</p><h1>설정</h1><p class="subheading">단어장 데이터와 백업 파일을 관리합니다.</p></div></div>
         <div class="settings-panel">
-          <div class="setting-block">
-            <h2>Google AI API 키</h2>
-            <p class="setting-description">PDF 단어 분석에 사용할 Gemini API 키를 입력하세요.</p>
-            <div class="api-input-row"><input type="password" id="apiKeyInput" placeholder="Google AI API 키 입력" autocomplete="off"><button class="button button-secondary" id="toggleApiKey">표시</button></div>
-            <button class="button button-primary save-key-button" id="saveApiKey">API 키 저장</button>
-            <p class="fine-print">키는 이 브라우저의 로컬 저장소에 보관됩니다. GitHub 저장소에는 업로드되지 않습니다.</p>
-          </div>
           <div class="setting-block">
             <h2>단어장 백업 및 복원</h2>
             <p class="setting-description">등록한 단어와 암기 상태를 JSON 파일로 저장하거나 복원합니다.</p>
@@ -129,6 +122,16 @@
       <textarea id="bulkText" rows="9" placeholder="勉強	べんきょう	공부&#10;学校	がっこう	학교"></textarea>
       <p class="fine-print">이미 등록된 한자 단어는 중복 추가하지 않습니다.</p>
       <div class="modal-actions"><button class="button button-outline" id="cancelText">취소</button><button class="button button-primary" id="addTextWords">단어 추가</button></div>
+    </div>
+  </div>
+  <div class="modal-backdrop" id="pdfReviewModal" hidden>
+    <div class="modal pdf-review-modal" role="dialog" aria-modal="true" aria-labelledby="pdfReviewTitle">
+      <div class="modal-heading"><div><p class="eyebrow">PDF IMPORT REVIEW</p><h2 id="pdfReviewTitle">추출 단어 검토</h2></div><button class="icon-button" id="closePdfReview" aria-label="닫기">×</button></div>
+      <p class="modal-description" id="pdfReviewSummary">PDF에서 찾은 단어 후보를 확인하세요.</p>
+      <div class="review-toolbar"><label><input type="checkbox" id="selectAllCandidates" checked> 전체 선택</label><span id="reviewCount"></span></div>
+      <div class="review-table-wrap"><table class="review-table"><thead><tr><th>등록</th><th>한자·표기</th><th>히라가나</th><th>뜻</th><th>판정</th></tr></thead><tbody id="pdfReviewRows"></tbody></table></div>
+      <p class="fine-print">제목·페이지 번호·반복 문구는 우선 제외합니다. 자동 분류는 추정이므로 등록 전 내용을 확인해 주세요.</p>
+      <div class="modal-actions"><button class="button button-outline" id="cancelPdfReview">취소</button><button class="button button-primary" id="confirmPdfImport">선택한 단어 등록</button></div>
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>

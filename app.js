@@ -1,7 +1,5 @@
 /* ことば帳 - local-first Japanese vocabulary app */
 const STORAGE_KEY = "kotobacho_data_v1";
-const API_KEY_STORAGE = "kotobacho_gemini_key";
-const MODEL = "gemini-2.5-flash";
 
 let appData = loadData();
 let session = { queue: [], index: 0, direction: "kanji-hira", answerType: "choice", current: null, answered: false, question: null };
@@ -86,42 +84,124 @@ document.getElementById("addTextWords").addEventListener("click",()=>{
   const result=addWords(items);document.getElementById("bulkText").value="";closeModal();showToast(`${result.added}개 추가, ${result.skipped}개 건너뜀`);
 });
 
-async function extractPdfText(file){
+// PDF.js layout-aware extraction. Coordinates help distinguish columns and repeated headers/footers.
+async function extractPdfLines(file){
   if(!window.pdfjsLib) throw new Error("PDF 읽기 모듈을 불러오지 못했습니다. 인터넷 연결을 확인해 주세요.");
   pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-  const buffer=await file.arrayBuffer();const pdf=await pdfjsLib.getDocument({data:buffer}).promise;
-  let text="";
-  for(let i=1;i<=pdf.numPages;i++){const page=await pdf.getPage(i);const content=await page.getTextContent();text+=content.items.map(x=>x.str).join(" ")+"\n";}
-  return text.trim();
-}
-async function parseWithGemini(text){
-  const key=localStorage.getItem(API_KEY_STORAGE);if(!key)throw new Error("먼저 설정 페이지에서 Google AI API 키를 저장해 주세요.");
-  const chunks=[];const max=14000;for(let i=0;i<text.length;i+=max)chunks.push(text.slice(i,i+max));
-  let all=[];
-  for(let i=0;i<chunks.length;i++){
-    const prompt=`다음 일본어 학습 자료에서 단어 목록을 추출해 JSON 배열로만 반환하세요. 각 객체는 kanji(표기), hiragana(정확한 히라가나 읽기), meaning(간결한 한국어 뜻) 필드를 가져야 합니다. 예문 전체나 문장, 문법 설명, 중복 항목, 고유명사로 보이는 항목은 제외하고 단어만 추출하세요. 한자 표기가 없는 단어는 원문 표기를 kanji 필드에 넣으세요. 읽기가 확실하지 않은 항목은 제외하세요. 마크다운 코드블록 없이 JSON만 출력하세요.\n\n자료 (${i+1}/${chunks.length}):\n${chunks[i]}`;
-    const response=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,{
-      method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":key},
-      body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{temperature:0.1,responseMimeType:"application/json"}})
-    });
-    const data=await response.json();
-    if(!response.ok)throw new Error(data.error?.message||`Gemini API 오류 (${response.status})`);
-    const output=data.candidates?.[0]?.content?.parts?.map(p=>p.text||"").join("")||"";
-    let parsed;try{parsed=JSON.parse(output.replace(/^```(?:json)?\s*/i,"").replace(/\s*```$/,""));}catch(e){throw new Error("AI 응답을 단어 목록으로 변환하지 못했습니다. PDF 내용을 확인해 주세요.");}
-    if(Array.isArray(parsed))all=all.concat(parsed);else if(Array.isArray(parsed.words))all=all.concat(parsed.words);
+  const pdf=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise;
+  const pages=[];
+  for(let pageNo=1;pageNo<=pdf.numPages;pageNo++){
+    const page=await pdf.getPage(pageNo), content=await page.getTextContent(), viewport=page.getViewport({scale:1});
+    const items=content.items.filter(x=>x.str&&x.str.trim()).map(x=>({text:x.str.trim(),x:x.transform?.[4]||0,y:x.transform?.[5]||0,width:x.width||0}));
+    const groups=[];
+    for(const item of items){
+      let group=groups.find(g=>Math.abs(g.y-item.y)<3.2);
+      if(!group){group={y:item.y,items:[]};groups.push(group);}
+      group.items.push(item);
+    }
+    const lines=groups.map(g=>{
+      g.items.sort((a,b)=>a.x-b.x);let text="",prev=null;
+      for(const it of g.items){
+        if(prev){const gap=it.x-(prev.x+prev.width);text+=(gap>7?"\t":gap>2?" ":"");}
+        text+=it.text;prev=it;
+      }
+      return {page:pageNo,y:g.y,pageHeight:viewport.height,text:text.replace(/\s+/g,m=>m.includes("\t")?"\t":" ").trim()};
+    }).filter(x=>x.text);
+    pages.push(...lines);
   }
-  return all;
+  return {pages,totalPages:pdf.numPages};
 }
+const RX={
+  hira:/^[\u3040-\u309Fー・\s]+$/u,
+  korean:/[\uAC00-\uD7A3]/u,
+  kanji:/[\u3400-\u4DBF\u4E00-\u9FFF々]/u,
+  japanese:/[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF]/u
+};
+function cleanCell(v){return String(v||"").replace(/[※＊*†‡]/g,"").replace(/^[-・●■□\s]+|[-・●■□\s]+$/g,"").trim();}
+function looksLikeNoise(line){
+  const t=line.trim();
+  if(!t||/^\d{1,4}(\s*[/／-]\s*\d{1,4})?$/.test(t))return true;
+  if(/^(第\s*\d+\s*[課章回]|目次|索引|解答|정답|목차|차례|학습목표)/i.test(t))return true;
+  if(/copyright|all rights reserved|무단 복제|출판|出版社|ページ|page\s*\d+/i.test(t))return true;
+  if(t.length>100)return true;
+  return false;
+}
+function parseCandidateLine(line){
+  const raw=line.text;
+  if(looksLikeNoise(raw))return null;
+  let cells=raw.includes("\t")?raw.split(/\t+/).map(cleanCell):raw.split(/\s{2,}/).map(cleanCell);
+  cells=cells.filter(Boolean);
+  if(cells.length<3)return null;
+  // Most common layout: Japanese headword, hiragana reading, Korean gloss.
+  let kanji="",hiragana="",meaning="";
+  for(let i=0;i<cells.length-2;i++){
+    const a=cells[i],b=cells[i+1],c=cells.slice(i+2).join(" ");
+    if(RX.japanese.test(a)&&RX.hira.test(b)&&RX.korean.test(c)){kanji=a;hiragana=b;meaning=c;break;}
+  }
+  if(!kanji||!hiragana||!meaning)return null;
+  if(kanji.length>24||hiragana.length>30||meaning.length>70)return null;
+  const confidence=(RX.kanji.test(kanji)?0.96:0.78)+(meaning.length>30?-0.15:0);
+  return {kanji,hiragana,meaning,confidence:Math.max(0.55,Math.min(0.99,confidence)),page:line.page,source:raw};
+}
+function buildPdfCandidates(extracted){
+  const counts=new Map();
+  for(const line of extracted.pages){const key=line.text.replace(/\s+/g," ").trim();counts.set(key,(counts.get(key)||0)+1);}
+  const candidates=[],seen=new Set();let excluded=0;
+  for(const line of extracted.pages){
+    const key=line.text.replace(/\s+/g," ").trim();
+    const nearEdge=line.y<38||line.y>line.pageHeight-38;
+    if(looksLikeNoise(key)||(counts.get(key)>1&&nearEdge)){excluded++;continue;}
+    const candidate=parseCandidateLine(line);
+    if(!candidate){excluded++;continue;}
+    const dedupe=`${candidate.kanji}|${candidate.hiragana}|${candidate.meaning}`;
+    if(seen.has(dedupe)){excluded++;continue;}
+    seen.add(dedupe);candidates.push(candidate);
+  }
+  return {candidates,excluded};
+}
+let pendingPdfCandidates=[];
+function closePdfReview(){document.getElementById("pdfReviewModal").hidden=true;pendingPdfCandidates=[];}
+function renderPdfReview(candidates,excluded,fileName){
+  pendingPdfCandidates=candidates;
+  const tbody=document.getElementById("pdfReviewRows");
+  document.getElementById("pdfReviewSummary").textContent=`${fileName} · 후보 ${candidates.length}개 · 제외한 줄 ${excluded}개. 등록할 항목을 확인하세요.`;
+  document.getElementById("reviewCount").textContent=`후보 ${candidates.length}개`;
+  document.getElementById("selectAllCandidates").checked=true;
+  if(!candidates.length){tbody.innerHTML='<tr><td colspan="5" class="review-empty">단어 후보를 찾지 못했습니다. 텍스트형 PDF인지, 단어가 한자·히라가나·뜻 순서로 정렬되어 있는지 확인해 주세요.</td></tr>';}
+  else tbody.innerHTML=candidates.map((w,i)=>`<tr data-review-row="${i}">
+    <td><input type="checkbox" class="candidate-check" checked aria-label="${escapeHTML(w.kanji)} 등록"></td>
+    <td><input type="text" data-field="kanji" value="${escapeHTML(w.kanji)}"></td>
+    <td><input type="text" data-field="hiragana" value="${escapeHTML(w.hiragana)}"></td>
+    <td><input type="text" data-field="meaning" value="${escapeHTML(w.meaning)}"></td>
+    <td><span class="review-badge ${w.confidence<0.85?"review-low":""}">${w.confidence<0.85?"확인 필요":"형식 일치"}</span></td>
+  </tr>`).join("");
+  document.getElementById("pdfReviewModal").hidden=false;
+}
+document.getElementById("closePdfReview").addEventListener("click",closePdfReview);
+document.getElementById("cancelPdfReview").addEventListener("click",closePdfReview);
+document.getElementById("pdfReviewModal").addEventListener("click",e=>{if(e.target.id==="pdfReviewModal")closePdfReview();});
+document.getElementById("selectAllCandidates").addEventListener("change",e=>document.querySelectorAll(".candidate-check").forEach(c=>c.checked=e.target.checked));
+document.getElementById("confirmPdfImport").addEventListener("click",()=>{
+  const rows=[...document.querySelectorAll("#pdfReviewRows tr[data-review-row]")];
+  const items=[];
+  for(const row of rows){if(!row.querySelector(".candidate-check")?.checked)continue;
+    const item={};row.querySelectorAll("[data-field]").forEach(input=>item[input.dataset.field]=input.value.trim());
+    if(item.kanji&&item.hiragana&&item.meaning)items.push(item);
+  }
+  if(!items.length){showToast("등록할 단어를 선택해 주세요.");return;}
+  const result=addWords(items);closePdfReview();showToast(`${result.added}개 추가, ${result.skipped}개 중복 또는 형식 오류로 제외`);
+});
 document.getElementById("pdfInput").addEventListener("change",async e=>{
   const file=e.target.files[0];e.target.value="";if(!file)return;
   if(file.type!=="application/pdf"){showToast("PDF 파일만 선택할 수 있어요.");return;}
   const button=document.querySelector(".file-button");button.style.opacity=".55";
-  showToast("PDF 텍스트를 읽고 있어요. 잠시 기다려 주세요.");
+  showToast("PDF의 글자와 배치를 분석하고 있어요.");
   try{
-    const text=await extractPdfText(file);if(!text){throw new Error("PDF에서 텍스트를 추출하지 못했습니다. 스캔 이미지 PDF는 현재 지원하지 않습니다.");}
-    const words=await parseWithGemini(text);if(!words.length)throw new Error("추출된 단어가 없습니다.");
-    const result=addWords(words);showToast(`${result.added}개 단어를 추가했어요. ${result.skipped}개는 중복 또는 형식 오류로 제외했어요.`);
-  }catch(err){alert(err.message); }
+    const extracted=await extractPdfLines(file);
+    if(!extracted.pages.length)throw new Error("PDF에서 텍스트를 읽지 못했습니다. 스캔 이미지 PDF는 OCR이 필요합니다.");
+    const result=buildPdfCandidates(extracted);
+    renderPdfReview(result.candidates,result.excluded,file.name);
+  }catch(err){alert(err.message);}
   finally{button.style.opacity="1";}
 });
 
@@ -206,9 +286,6 @@ function finishStudy(){
   const next=document.getElementById("nextWord");next.disabled=false;next.textContent="설정으로 돌아가기";
 }
 
-document.getElementById("apiKeyInput").value=localStorage.getItem(API_KEY_STORAGE)||"";
-document.getElementById("saveApiKey").addEventListener("click",()=>{const key=document.getElementById("apiKeyInput").value.trim();if(!key){localStorage.removeItem(API_KEY_STORAGE);showToast("API 키를 삭제했어요.");return;}localStorage.setItem(API_KEY_STORAGE,key);showToast("API 키를 이 브라우저에 저장했어요.");});
-document.getElementById("toggleApiKey").addEventListener("click",()=>{const input=document.getElementById("apiKeyInput");input.type=input.type==="password"?"text":"password";document.getElementById("toggleApiKey").textContent=input.type==="password"?"표시":"숨기기";});
 function renderBackupMeta(){
   const label=appData.restoredFrom?`복원 파일: ${appData.restoredFrom}`:`최초 생성: ${formatDate(appData.createdAt)}`;
   document.getElementById("backupMeta").textContent=label;
